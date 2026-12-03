@@ -8,7 +8,6 @@ import math
 import multiprocessing
 import os
 import random
-import subprocess
 import sys
 import threading
 import time
@@ -47,9 +46,7 @@ FEATHER_GRAVITY = 60.0
 FEATHER_MAX_FALL = 25.0
 FEATHER_DRAG = 2.0
 MIN_COLS, MIN_ROWS = 40, 16
-APPLE_TERMINAL = "Apple_Terminal"
-MIN_TERMINAL_FONT = 4
-OSASCRIPT_TIMEOUT = 3.0
+APPLE_TERMINAL_MESSAGE = "Apple.terminal sucks for gaming. Install Iterm2 from https://iterm2.com."
 SAMPLE_RATE = 44100
 AUDIO_BLOCK = 512
 AUDIO_LATENCY = 0.06
@@ -473,13 +470,8 @@ def hex_rgb(color: str) -> tuple[int, int, int]:
 class Game:
     """All game state plus the step (physics) and render (half-block pixels) logic."""
 
-    def __init__(self, wide: bool = False) -> None:
-        """Create a game sized for a default terminal and load the saved high score.
-
-        wide draws each pixel as two coloured spaces instead of half a block character,
-        for terminals such as Apple Terminal whose block glyphs leave gaps between rows.
-        """
-        self.wide = wide
+    def __init__(self) -> None:
+        """Create a game sized for a default terminal and load the saved high score."""
         self.cols = 80
         self.rows = 24
         self.best = load_highscore()
@@ -490,19 +482,8 @@ class Game:
 
     @property
     def height_px(self) -> int:
-        """Height of the play field in pixels, minus the status line: two per row, or one in wide mode."""
-        return (self.rows - 1) * (1 if self.wide else 2)
-
-    @property
-    def px_w(self) -> int:
-        """Width of the play field in pixels: one per column, or one per two columns in wide mode."""
-        return self.cols // 2 if self.wide else self.cols
-
-    def min_size(self) -> tuple[int, int]:
-        """Smallest terminal (columns, rows) that gives the play field its minimum pixel size."""
-        if self.wide:
-            return MIN_COLS * 2, (MIN_ROWS - 1) * 2 + 1
-        return MIN_COLS, MIN_ROWS
+        """Height of the play field in pixels: two per terminal row, minus the status line."""
+        return (self.rows - 1) * 2
 
     @property
     def ground_top(self) -> int:
@@ -512,7 +493,7 @@ class Game:
     @property
     def bird_x(self) -> int:
         """Fixed column of the bird's left edge."""
-        return self.px_w // 4
+        return self.cols // 4
 
     @property
     def speed(self) -> float:
@@ -539,7 +520,7 @@ class Game:
         self.vy = 0.0
         self.pipes: list[Pipe] = []
         self.ground_offset = 0.0
-        self.clouds = [self.make_cloud(random.uniform(0, self.px_w)) for _ in range(max(3, self.px_w // 25))]
+        self.clouds = [self.make_cloud(random.uniform(0, self.cols)) for _ in range(max(3, self.cols // 25))]
 
     def resize(self, cols: int, rows: int) -> None:
         """Adopt the current terminal size; physics and drawing read it from here."""
@@ -547,8 +528,7 @@ class Game:
 
     def too_small(self) -> bool:
         """Whether the terminal is too small to play in."""
-        min_cols, min_rows = self.min_size()
-        return self.cols < min_cols or self.rows < min_rows
+        return self.cols < MIN_COLS or self.rows < MIN_ROWS
 
     def make_cloud(self, x: float) -> Cloud:
         """Create a cloud at column x with a random size and height in the upper sky."""
@@ -586,7 +566,7 @@ class Game:
                 max_jump = self.height_px * 0.35
                 prev = self.pipes[-1].gap_center
                 center = min(max(center, prev - max_jump), prev + max_jump)
-        x = self.pipes[-1].x + PIPE_SPACING if self.pipes else float(self.px_w + 2)
+        x = self.pipes[-1].x + PIPE_SPACING if self.pipes else float(self.cols + 2)
         self.pipes.append(Pipe(x=x, gap_center=center, gap=gap))
 
     def step(self, dt: float) -> None:
@@ -599,7 +579,7 @@ class Game:
             for cloud in self.clouds:
                 cloud.x -= self.speed * CLOUD_PARALLAX * dt
                 if cloud.x + cloud.w < 0:
-                    new = self.make_cloud(self.px_w + random.uniform(0, 20))
+                    new = self.make_cloud(self.cols + random.uniform(0, 20))
                     cloud.x, cloud.y, cloud.w = new.x, new.y, new.w
         if self.state == "ready":
             self.y = self.ground_top / 2 - BIRD_H / 2 + math.sin(self.t * 4) * 2
@@ -617,7 +597,7 @@ class Game:
         for pipe in self.pipes:
             pipe.x -= self.speed * dt
         self.pipes = [p for p in self.pipes if p.x + PIPE_WIDTH + 1 >= 0]
-        while not self.pipes or self.pipes[-1].x <= self.px_w + 2 - PIPE_SPACING:
+        while not self.pipes or self.pipes[-1].x <= self.cols + 2 - PIPE_SPACING:
             self.spawn_pipe()
         for pipe in self.pipes:
             if not pipe.scored and round(pipe.x) + PIPE_WIDTH < self.bird_x:
@@ -717,7 +697,7 @@ class Game:
 
     def paint(self) -> list[list[str]]:
         """Draw the world into a pixel grid of #rrggbb colors, back to front."""
-        cols, h, gt = self.px_w, self.height_px, self.ground_top
+        cols, h, gt = self.cols, self.height_px, self.ground_top
         grid = [[c] * cols for c in self.sky()]
         for cloud in self.clouds:
             ch = max(3, cloud.w // 3)
@@ -778,40 +758,27 @@ class Game:
             return lines
         return []
 
-    def half_block_cells(self, grid: list[list[str]]) -> list[list[tuple[str, str]]]:
-        """Turn the pixel grid into cells holding two pixels each, stacked with the ▀ half block."""
-        return [
-            [
-                (f"bg:{top}", " ") if top == bot else (f"fg:{top} bg:{bot}", "▀")
-                for top, bot in zip(grid[2 * r], grid[2 * r + 1])
-            ]
-            for r in range(len(grid) // 2)
-        ]
-
-    def wide_cells(self, grid: list[list[str]], cols: int) -> list[list[tuple[str, str]]]:
-        """Turn the pixel grid into cells where each pixel is two coloured spaces, padding odd widths."""
-        cells = []
-        for pixel_row in grid:
-            row = [(f"bg:{c}", " ") for c in pixel_row for _ in range(2)]
-            row += [row[-1]] * (cols - len(row))
-            cells.append(row)
-        return cells
-
     def render(self, cols: int, rows: int) -> list[tuple[str, str]]:
         """Render the whole screen as prompt_toolkit formatted text fragments."""
         self.resize(cols, rows)
         if self.too_small():
-            min_cols, min_rows = self.min_size()
-            return [("", f"Happy Bird needs at least {min_cols}x{min_rows}, this terminal is {cols}x{rows}.")]
+            return [("", f"Happy Bird needs at least {MIN_COLS}x{MIN_ROWS}, this terminal is {cols}x{rows}.")]
         grid = self.paint()
-        cells = self.wide_cells(grid, cols) if self.wide else self.half_block_cells(grid)
+        cells: list[list[tuple[str, str]]] = []
+        for r in range(rows - 1):
+            top_row, bot_row = grid[2 * r], grid[2 * r + 1]
+            cells.append(
+                [
+                    (f"bg:{top}", " ") if top == bot else (f"fg:{top} bg:{bot}", "▀")
+                    for top, bot in zip(top_row, bot_row)
+                ]
+            )
         if self.state == "playing":
             put_text(cells, 1, f" {self.score} ", OVERLAY_STYLE)
         if self.state == "dead" and self.t - self.died_at >= FLASH_TIME:
             for x, y, color in self.bird_pixels():
-                row, col = (y, 2 * x) if self.wide else (y // 2, x)
-                if color == BIRD_PALETTE["K"] and 0 <= row < len(cells) and 0 <= col < cols:
-                    cells[row][col] = (EYE_STYLE, "×")
+                if color == BIRD_PALETTE["K"] and 0 <= y // 2 < len(cells) and 0 <= x < cols:
+                    cells[y // 2][x] = (EYE_STYLE, "×")
         lines = self.overlay_lines()
         if lines:
             width = max(len(line) for line in lines) + 6
@@ -941,97 +908,9 @@ def build_app(game: Game, audio: Audio) -> Application:
     return app
 
 
-def terminal_tab_script(tty: str, body: str) -> str:
-    """Wrap AppleScript so body runs with w and t bound to the Terminal.app window and tab on tty."""
-    return f"""
-tell application "Terminal"
-    repeat with w in windows
-        repeat with t in tabs of w
-            if tty of t is "{tty}" then
-{body}
-            end if
-        end repeat
-    end repeat
-end tell
-"""
-
-
-def run_osascript(script: str) -> str | None:
-    """Run AppleScript and return its output, or None if it fails, times out or is not allowed."""
-    try:
-        result = subprocess.run(
-            ["osascript", "-e", script], capture_output=True, text=True, timeout=OSASCRIPT_TIMEOUT
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return result.stdout.strip() if result.returncode == 0 else None
-
-
-def own_tty() -> str | None:
-    """Return the tty device the game draws on, or None when stdout is not a terminal."""
-    try:
-        return os.ttyname(sys.stdout.fileno())
-    except OSError:
-        return None
-
-
-def shrink_terminal_font(tty: str) -> tuple[int, int, int] | None:
-    """Halve the font of the game's own Terminal.app tab while keeping its window size, for more pixels.
-
-    Terminal.app keeps the column and row count when the font changes and resizes the window,
-    sometimes after a delay, so the window's bounds are put back once that resize has happened and
-    checked until they hold. Only this tab changes; saved profiles are untouched. Returns the
-    original (font size, columns, rows) to restore later, or None if nothing changed.
-    """
-    body = f"""
-                set b to bounds of w
-                set s to font size of t
-                set c to number of columns of t
-                set r to number of rows of t
-                set n to s div 2
-                if n < {MIN_TERMINAL_FONT} then set n to {MIN_TERMINAL_FONT}
-                if n is not less than s then return ""
-                set font size of t to n
-                repeat 20 times
-                    delay 0.05
-                    set bounds of w to b
-                    delay 0.05
-                    if (bounds of w) is b then exit repeat
-                end repeat
-                return (s as text) & "," & (c as text) & "," & (r as text)
-"""
-    out = run_osascript(terminal_tab_script(tty, body))
-    try:
-        size, cols, rows = (int(v) for v in (out or "").split(","))
-    except ValueError:
-        return None
-    return size, cols, rows
-
-
-def restore_terminal_font(tty: str, original: tuple[int, int, int]) -> None:
-    """Put the tab back to its original font size and column and row count, so the window is as before.
-
-    Restoring the cell count rather than the window bounds is immune to Terminal.app resizing the
-    window late after a font change; the result is checked and retried until it holds.
-    """
-    size, cols, rows = original
-    body = f"""
-                set font size of t to {size}
-                repeat 20 times
-                    delay 0.05
-                    set number of columns of t to {cols}
-                    set number of rows of t to {rows}
-                    delay 0.05
-                    if (number of columns of t) is {cols} and (number of rows of t) is {rows} then exit repeat
-                end repeat
-                return "ok"
-"""
-    run_osascript(terminal_tab_script(tty, body))
-
-
 async def main_async() -> None:
     """Start the game loop alongside the application and stop it when the app exits."""
-    game = Game(wide=os.environ.get("TERM_PROGRAM") == APPLE_TERMINAL)
+    game = Game()
     audio = Audio()
     game.sound_label = audio.label
     app = build_app(game, audio)
@@ -1044,14 +923,10 @@ async def main_async() -> None:
 
 
 def main() -> None:
-    """Entry point: run Happy Bird until the player quits, with smaller font in Apple Terminal while playing."""
-    tty = own_tty() if os.environ.get("TERM_PROGRAM") == APPLE_TERMINAL else None
-    original = shrink_terminal_font(tty) if tty else None
-    try:
-        asyncio.run(main_async())
-    finally:
-        if tty and original:
-            restore_terminal_font(tty, original)
+    """Entry point: refuse to run in Apple Terminal, otherwise run Happy Bird until the player quits."""
+    if os.environ.get("TERM_PROGRAM") == "Apple_Terminal":
+        sys.exit(APPLE_TERMINAL_MESSAGE)
+    asyncio.run(main_async())
 
 
 if __name__ == "__main__":
