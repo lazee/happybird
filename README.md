@@ -2,6 +2,8 @@
 
 Flap through the pipes, right in your terminal.
 
+<img width="1015" height="922" alt="image" src="https://github.com/user-attachments/assets/3e3e1ec6-beeb-4d69-8148-383927330cf4" />
+
 ## Install
 
 ```sh
