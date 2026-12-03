@@ -10,8 +10,6 @@ Flap through the pipes, right in your terminal.
 curl -LsSf https://raw.githubusercontent.com/lazee/happybird/main/install.sh | sh
 ```
 
-Asks before installing [uv](https://github.com/astral-sh/uv) if it's missing. Run again to upgrade.
-
 With uv already installed:
 
 ```sh
