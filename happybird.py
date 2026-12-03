@@ -38,6 +38,12 @@ GROUND_PX = 5
 CLOUD_PARALLAX = 0.3
 RESTART_DELAY = 0.6
 GAMEOVER_SONG_DELAY = 0.5
+SPIN_RATE = 12.0
+FLASH_TIME = 0.07
+MAX_FALL_WAIT = 1.0
+FEATHER_GRAVITY = 60.0
+FEATHER_MAX_FALL = 25.0
+FEATHER_DRAG = 2.0
 MIN_COLS, MIN_ROWS = 40, 16
 SAMPLE_RATE = 44100
 AUDIO_BLOCK = 512
@@ -86,6 +92,34 @@ BIRD_FRAMES = [
 ]
 BIRD_W = len(BIRD_FRAMES[0][0])
 BIRD_H = len(BIRD_FRAMES[0])
+FLASH_COLOR = "#ffffff"
+EYE_STYLE = f"fg:#202020 bg:{BIRD_PALETTE['Y']} bold"
+FEATHER_COLORS = [BIRD_PALETTE["Y"], BIRD_PALETTE["W"], BIRD_PALETTE["w"]]
+
+
+def rotate_cw(frame: list[str]) -> list[str]:
+    """Rotate a sprite frame (list of equal-length strings) 90 degrees clockwise."""
+    h = len(frame)
+    return ["".join(frame[h - 1 - r][c] for r in range(h)) for c in range(len(frame[0]))]
+
+
+BIRD_SPIN = [BIRD_FRAMES[0]]
+for _ in range(3):
+    BIRD_SPIN.append(rotate_cw(BIRD_SPIN[-1]))
+BIRD_CRASHED = BIRD_FRAMES[0][::-1]
+
+
+@dataclass
+class Feather:
+    """A feather particle from the crash: position in pixels, velocity in pixels per second."""
+
+    x: float
+    y: float
+    vx: float
+    vy: float
+    color: str
+    life: float
+    age: float = 0.0
 
 
 @dataclass
@@ -426,6 +460,11 @@ def lerp_color(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> st
     return f"#{r:02x}{g:02x}{bl:02x}"
 
 
+def hex_rgb(color: str) -> tuple[int, int, int]:
+    """Parse a #rrggbb string into an RGB tuple."""
+    return int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16)
+
+
 class Game:
     """All game state plus the step (physics) and render (half-block pixels) logic."""
 
@@ -472,6 +511,9 @@ class Game:
         self.gameover_played = False
         self.t = 0.0
         self.died_at = 0.0
+        self.landed_at: float | None = None
+        self.settled_at: float | None = None
+        self.feathers: list[Feather] = []
         self.y = self.ground_top / 2 - BIRD_H / 2
         self.vy = 0.0
         self.pipes: list[Pipe] = []
@@ -499,7 +541,7 @@ class Game:
         elif self.state == "playing":
             self.vy = FLAP_VELOCITY
             self.events.append("flap")
-        elif self.state == "dead" and self.t - self.died_at >= RESTART_DELAY:
+        elif self.state == "dead" and self.settled_at is not None and self.t - self.settled_at >= RESTART_DELAY:
             self.reset()
 
     def toggle_pause(self) -> None:
@@ -543,7 +585,7 @@ class Game:
         self.vy = min(MAX_FALL_SPEED, self.vy + GRAVITY * dt)
         self.y += self.vy * dt
         if self.state == "dead":
-            self.y = min(self.y, self.ground_top - BIRD_H)
+            self.step_crash(dt)
             if not self.gameover_played and self.t - self.died_at >= GAMEOVER_SONG_DELAY:
                 self.gameover_played = True
                 self.events.append("gameover")
@@ -563,15 +605,61 @@ class Game:
         if self.collides():
             self.die()
 
+    def step_crash(self, dt: float) -> None:
+        """Animate the crash: the bird tumbles until it lands, feathers drift, and the crash settles.
+
+        The crash counts as settled once the bird lands, or after MAX_FALL_WAIT at the latest;
+        the game over box and the restart delay start from that moment.
+        """
+        if self.landed_at is None:
+            if max(y for _, y, _ in self.bird_pixels()) >= self.ground_top - 1:
+                self.landed_at = self.t
+        if self.landed_at is not None:
+            self.y, self.vy = float(self.ground_top - BIRD_H), 0.0
+        if self.settled_at is None and (self.landed_at is not None or self.t - self.died_at >= MAX_FALL_WAIT):
+            self.settled_at = self.t
+        for f in self.feathers:
+            f.age += dt
+            f.vx -= f.vx * FEATHER_DRAG * dt
+            f.vy = min(FEATHER_MAX_FALL, f.vy + FEATHER_GRAVITY * dt)
+            f.x += f.vx * dt
+            f.y += f.vy * dt
+        self.feathers = [f for f in self.feathers if f.age < f.life and f.y < self.ground_top]
+
+    def bird_frame(self) -> list[str]:
+        """Pick the sprite: wing flaps while alive, a spin while crashing, upside down once landed."""
+        if self.state != "dead":
+            return BIRD_FRAMES[int(self.t * 8) % 2]
+        if self.landed_at is not None:
+            return BIRD_CRASHED
+        return BIRD_SPIN[int((self.t - self.died_at) * SPIN_RATE) % 4]
+
     def bird_pixels(self) -> list[tuple[int, int, str]]:
-        """Return (x, y, color) for every opaque pixel of the bird's current animation frame."""
-        frame = BIRD_FRAMES[int(self.t * 8) % 2] if self.state != "dead" else BIRD_FRAMES[0]
-        top = round(self.y)
+        """Return (x, y, color) for every opaque pixel of the bird, rotated frames centred on the bird."""
+        frame = self.bird_frame()
+        left = self.bird_x + (BIRD_W - len(frame[0])) // 2
+        top = round(self.y) + (BIRD_H - len(frame)) // 2
         return [
-            (self.bird_x + dx, top + dy, BIRD_PALETTE[ch])
+            (left + dx, top + dy, BIRD_PALETTE[ch])
             for dy, line in enumerate(frame)
             for dx, ch in enumerate(line)
             if ch != "."
+        ]
+
+    def spawn_feathers(self) -> None:
+        """Burst 8 to 12 feathers out of the bird's centre."""
+        cx = self.bird_x + BIRD_W / 2
+        cy = self.y + BIRD_H / 2
+        self.feathers = [
+            Feather(
+                x=cx,
+                y=cy,
+                vx=random.uniform(-30.0, 30.0),
+                vy=random.uniform(-45.0, -5.0),
+                color=random.choice(FEATHER_COLORS),
+                life=random.uniform(0.7, 1.2),
+            )
+            for _ in range(random.randint(8, 12))
         ]
 
     def collides(self) -> bool:
@@ -589,7 +677,10 @@ class Game:
         self.state = "dead"
         self.events.append("crash")
         self.died_at = self.t
+        self.landed_at = None
+        self.settled_at = None
         self.vy = max(self.vy, 0.0)
+        self.spawn_feathers()
         if self.score > self.best:
             self.best = self.score
             self.new_best = True
@@ -636,9 +727,16 @@ class Game:
                     row[px] = GRASS_DARK
                 else:
                     row[px] = DIRT_DARK if ((px + offset + depth) // 2) % 2 else DIRT_LIGHT
+        if self.state == "dead" and self.t - self.died_at < FLASH_TIME:
+            return [[FLASH_COLOR] * cols for _ in range(h)]
         for x, y, color in self.bird_pixels():
             if 0 <= x < cols and 0 <= y < h:
                 grid[y][x] = color
+        for f in self.feathers:
+            px, py = int(f.x), int(f.y)
+            if 0 <= px < cols and 0 <= py < h:
+                fade = max(0.0, (f.age / f.life - 0.6) / 0.4)
+                grid[py][px] = lerp_color(hex_rgb(f.color), hex_rgb(grid[py][px]), fade)
         return grid
 
     def overlay_lines(self) -> list[str]:
@@ -648,10 +746,12 @@ class Game:
         if self.state == "paused":
             return ["PAUSED", "", "press p to resume"]
         if self.state == "dead":
+            if self.settled_at is None:
+                return []
             lines = ["GAME OVER", "", f"score {self.score}   best {self.best}"]
             if self.new_best:
                 lines.append("★ NEW BEST! ★")
-            if self.t - self.died_at >= RESTART_DELAY:
+            if self.t - self.settled_at >= RESTART_DELAY:
                 lines += ["", "press space to play again"]
             return lines
         return []
@@ -673,6 +773,10 @@ class Game:
             )
         if self.state == "playing":
             put_text(cells, 1, f" {self.score} ", OVERLAY_STYLE)
+        if self.state == "dead" and self.t - self.died_at >= FLASH_TIME:
+            for x, y, color in self.bird_pixels():
+                if color == BIRD_PALETTE["K"] and 0 <= y // 2 < len(cells) and 0 <= x < cols:
+                    cells[y // 2][x] = (EYE_STYLE, "×")
         lines = self.overlay_lines()
         if lines:
             width = max(len(line) for line in lines) + 6
