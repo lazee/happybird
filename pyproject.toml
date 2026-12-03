@@ -4,6 +4,8 @@ version = "0.1.0"
 description = "Flap through the pipes, right in your terminal."
 readme = "README.md"
 requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
 dependencies = [
     "prompt_toolkit>=3.0.43",
     "sounddevice>=0.5.6",
