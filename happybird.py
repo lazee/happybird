@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 import math
+import multiprocessing
 import os
 import random
 import threading
 import time
 from array import array
 from dataclasses import dataclass
+from multiprocessing.connection import Connection
 from pathlib import Path
 
 from prompt_toolkit.application import Application
@@ -35,9 +37,14 @@ PIPE_SPACING = 32
 GROUND_PX = 5
 CLOUD_PARALLAX = 0.3
 RESTART_DELAY = 0.6
+GAMEOVER_SONG_DELAY = 0.5
 MIN_COLS, MIN_ROWS = 40, 16
-SAMPLE_RATE = 22050
+SAMPLE_RATE = 44100
 AUDIO_BLOCK = 512
+AUDIO_LATENCY = 0.06
+AUDIO_START_TIMEOUT = 5.0
+RETRIGGER_SOUNDS = {"flap"}
+RETRIGGER_MIN_GAP = 0.08
 MASTER_VOLUME = 0.8
 MUSIC_EIGHTH = 0.2
 
@@ -124,6 +131,21 @@ def save_highscore(best: int) -> None:
         pass
 
 
+def poly_blep(t: float, dt: float) -> float:
+    """PolyBLEP correction for a waveform step at phase 0, used to band-limit square waves.
+
+    t is the phase in [0, 1) measured from the step and dt the phase increment per sample;
+    the result smooths the two samples around the step so its harmonics do not alias.
+    """
+    if t < dt:
+        t /= dt
+        return t + t - t * t - 1.0
+    if t > 1.0 - dt:
+        t = (t - 1.0) / dt
+        return t * t + t + t + 1.0
+    return 0.0
+
+
 def synth(
     freq_start: float,
     freq_end: float,
@@ -144,13 +166,17 @@ def synth(
     out = []
     for i in range(n):
         t = i / n
-        phase = (phase + (freq_start + (freq_end - freq_start) * t) / SAMPLE_RATE) % 1.0
+        dt = (freq_start + (freq_end - freq_start) * t) / SAMPLE_RATE
+        phase = (phase + dt) % 1.0
         if wave == "triangle":
             s = 4.0 * abs(phase - 0.5) - 1.0
         elif wave == "noise":
             s = random.uniform(-1.0, 1.0)
         else:
             s = 1.0 if phase < duty else -1.0
+            if dt > 0:
+                s += poly_blep(phase, dt) - poly_blep((phase - duty) % 1.0, dt)
+            s -= 2.0 * duty - 1.0
         out.append(s * volume * min(1.0, i / attack) * (1.0 - t) ** decay)
     return out
 
@@ -194,6 +220,12 @@ def make_sounds() -> dict[str, list[float]]:
         "flap": synth(380, 820, 0.09, "square", 0.22, 1.5, 0.25),
         "point": synth(988, 988, 0.07, "square", 0.2, 0.3) + synth(1319, 1319, 0.16, "square", 0.2, 1.2),
         "crash": mix(synth(0, 0, 0.18, "noise", 0.25, 2.0), synth(420, 90, 0.45, "triangle", 0.25, 1.0)),
+        "gameover": mix(
+            melody([79, 75, 72, None, 74, 71, 67, None], 0.15, "square", 0.1, 0.6)
+            + synth(midi_freq(60), midi_freq(60), 0.8, "square", 0.1, 1.5),
+            melody([48, 43], 0.6, "triangle", 0.2, 0.5)
+            + synth(midi_freq(36), midi_freq(36), 0.8, "triangle", 0.22, 1.2),
+        ),
         "music": mix(
             melody(lead, MUSIC_EIGHTH, "square", 0.07, 0.6, 0.25),
             melody([n for n in bass for _ in range(2)], MUSIC_EIGHTH * 2, "triangle", 0.18, 0.4),
@@ -201,11 +233,11 @@ def make_sounds() -> dict[str, list[float]]:
     }
 
 
-class Audio:
-    """Plays effects and looping music through sounddevice; stays silent if no audio device works."""
+class Mixer:
+    """Plays effects and looping music through sounddevice; runs inside the audio process."""
 
     def __init__(self) -> None:
-        """Synthesize the sounds and open a low-latency output stream, falling back to silence."""
+        """Synthesize the sounds and open the output stream, falling back to silence on any error."""
         self.available = False
         self.muted = False
         self.music_on = False
@@ -222,7 +254,7 @@ class Audio:
                 channels=1,
                 dtype="int16",
                 blocksize=AUDIO_BLOCK,
-                latency="low",
+                latency=AUDIO_LATENCY,
                 callback=self._callback,
             )
             self.stream.start()
@@ -230,18 +262,26 @@ class Audio:
         except Exception:
             self.stream = None
 
-    @property
-    def label(self) -> str:
-        """Short sound state for the status bar: on, off, or n/a without an audio device."""
-        if not self.available:
-            return "n/a"
-        return "off" if self.muted else "on"
-
     def play(self, name: str) -> None:
-        """Start a sound effect; it overlaps with anything already playing."""
+        """Start a sound effect, overlapping other sounds.
+
+        A retrigger sound never overlaps itself: it cuts off its previous instance, or is skipped
+        if that instance started less than RETRIGGER_MIN_GAP ago, so rapid presses cannot buzz.
+        """
         if self.available and not self.muted:
+            samples = self.sounds[name]
             with self.lock:
-                self.voices.append([self.sounds[name], 0])
+                if name in RETRIGGER_SOUNDS:
+                    if any(v[0] is samples and v[1] < RETRIGGER_MIN_GAP * SAMPLE_RATE for v in self.voices):
+                        return
+                    self.voices = [v for v in self.voices if v[0] is not samples]
+                self.voices.append([samples, 0])
+
+    def stop(self, name: str) -> None:
+        """Cut off every playing instance of the named sound effect."""
+        if self.available:
+            with self.lock:
+                self.voices = [v for v in self.voices if v[0] is not self.sounds[name]]
 
     def set_music(self, on: bool, restart: bool = False) -> None:
         """Turn the music loop on or off, optionally rewinding it to the start."""
@@ -250,10 +290,10 @@ class Audio:
             if restart:
                 self.music_pos = 0
 
-    def toggle_mute(self) -> None:
-        """Mute or unmute everything, dropping effects that are mid-play when muting."""
+    def set_muted(self, muted: bool) -> None:
+        """Mute or unmute everything, dropping effects that are mid-play."""
         with self.lock:
-            self.muted = not self.muted
+            self.muted = muted
             self.voices.clear()
 
     def close(self) -> None:
@@ -284,6 +324,100 @@ class Audio:
                     self.music_pos = pos
         peak = 32767 * MASTER_VOLUME
         outdata[:] = array("h", (int(max(-1.0, min(1.0, s)) * peak) for s in buf)).tobytes()
+
+
+def audio_process(conn: Connection) -> None:
+    """Entry point of the audio process: open a Mixer, report whether it works, then obey commands.
+
+    Runs in its own interpreter so the game's rendering can never starve the audio callback.
+    Its stdout and stderr are silenced so audio library warnings cannot draw over the game.
+    """
+    devnull = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(devnull, 1)
+    os.dup2(devnull, 2)
+    mixer = Mixer()
+    conn.send(mixer.available)
+    if not mixer.available:
+        return
+    actions = {
+        "play": mixer.play,
+        "stop": mixer.stop,
+        "music": mixer.set_music,
+        "mute": mixer.set_muted,
+    }
+    try:
+        while True:
+            command, *args = conn.recv()
+            if command == "quit":
+                break
+            actions[command](*args)
+    except (EOFError, OSError):
+        pass
+    finally:
+        mixer.close()
+
+
+class Audio:
+    """Game-side handle to the audio process; every call is a small message, so it never blocks the game."""
+
+    def __init__(self) -> None:
+        """Start the audio process and wait briefly for it to report whether sound works."""
+        self.available = False
+        self.muted = False
+        self.proc = None
+        self.conn = None
+        try:
+            ctx = multiprocessing.get_context("spawn")
+            self.conn, child = ctx.Pipe()
+            self.proc = ctx.Process(target=audio_process, args=(child,), daemon=True)
+            self.proc.start()
+            child.close()
+            if self.conn.poll(AUDIO_START_TIMEOUT):
+                self.available = bool(self.conn.recv())
+        except Exception:
+            self.available = False
+
+    @property
+    def label(self) -> str:
+        """Short sound state for the status bar: on, off, or n/a without an audio device."""
+        if not self.available:
+            return "n/a"
+        return "off" if self.muted else "on"
+
+    def _send(self, *command: object) -> None:
+        """Send a command to the audio process, going silent if the process has gone away."""
+        if not self.available:
+            return
+        try:
+            self.conn.send(command)
+        except OSError:
+            self.available = False
+
+    def play(self, name: str) -> None:
+        """Ask the audio process to play a sound effect."""
+        if not self.muted:
+            self._send("play", name)
+
+    def stop(self, name: str) -> None:
+        """Ask the audio process to cut off a sound effect."""
+        self._send("stop", name)
+
+    def set_music(self, on: bool, restart: bool = False) -> None:
+        """Ask the audio process to turn the music loop on or off, optionally from the start."""
+        self._send("music", on, restart)
+
+    def toggle_mute(self) -> None:
+        """Mute or unmute all sound."""
+        self.muted = not self.muted
+        self._send("mute", self.muted)
+
+    def close(self) -> None:
+        """Tell the audio process to stop, and make sure it is gone."""
+        self._send("quit")
+        if self.proc is not None:
+            self.proc.join(timeout=1.0)
+            if self.proc.is_alive():
+                self.proc.terminate()
 
 
 def lerp_color(a: tuple[int, int, int], b: tuple[int, int, int], t: float) -> str:
@@ -335,6 +469,7 @@ class Game:
         self.state = "ready"
         self.score = 0
         self.new_best = False
+        self.gameover_played = False
         self.t = 0.0
         self.died_at = 0.0
         self.y = self.ground_top / 2 - BIRD_H / 2
@@ -409,6 +544,9 @@ class Game:
         self.y += self.vy * dt
         if self.state == "dead":
             self.y = min(self.y, self.ground_top - BIRD_H)
+            if not self.gameover_played and self.t - self.died_at >= GAMEOVER_SONG_DELAY:
+                self.gameover_played = True
+                self.events.append("gameover")
             return
         if self.y < 0:
             self.y, self.vy = 0.0, 0.0
@@ -595,6 +733,8 @@ def sync_audio(game: Game, audio: Audio, prev_state: str) -> None:
     for event in game.events:
         audio.play(event)
     game.events.clear()
+    if prev_state == "dead" and game.state == "ready":
+        audio.stop("gameover")
     if game.state != prev_state:
         audio.set_music(game.state == "playing", restart=prev_state == "ready")
     game.sound_label = audio.label
