@@ -1,0 +1,20 @@
+[project]
+name = "happybird"
+version = "0.1.0"
+description = "Flap through the pipes, right in your terminal."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "prompt_toolkit>=3.0.43",
+    "sounddevice>=0.5.6",
+]
+
+[project.scripts]
+happybird = "happybird:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["happybird.py"]
